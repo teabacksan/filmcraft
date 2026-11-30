@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use filmcraft_edit as edit;
 use filmcraft_edit::transcript::{self as tx, CaptionRules, SeqWord};
-use filmcraft_project::{CaptionFormat, CaptionTrack, ClipId, ItemId, ItemKind, Project, TrackId, Transcript};
+use filmcraft_project::{CaptionFormat, CaptionTrack, ClipId, ItemId, ItemKind, MediaRef, Project, TrackId, Transcript};
 use filmcraft_speech::{Options, SpeechError, Transcriber};
 use filmcraft_time::{TICKS_PER_SECOND, Tick, TimeRange};
 
@@ -126,9 +126,20 @@ fn audio_chunk_frames(rate: i64, channels: u32) -> Option<i64> {
     Some(AUDIO_CHUNK_SECONDS.saturating_mul(rate).min(max_frames).max(1))
 }
 
-/// Mono 16 kHz audio of a media item: `Ok(None)` when it has no audio, `Err` when its audio
-/// cannot be read (a decoding error, or longer than [`MAX_TRANSCRIBE_SECONDS`]).
-fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>, String> {
+/// One clip's audio to transcribe: checked on the editor's thread, decoded where the work runs.
+struct TranscribeWork {
+    item: ItemId,
+    name: String,
+    src: filmcraft_media::SharedSource,
+    /// Samples at the speech rate.
+    len: i64,
+    /// Samples decoded per read (see [`audio_chunk_frames`]).
+    chunk: i64,
+}
+
+/// What to transcribe for `item`: `Ok(None)` when it has no audio, `Err` when its audio cannot be
+/// read (offline, still loading, longer than [`MAX_TRANSCRIBE_SECONDS`], an impossible channel count).
+fn item_source(s: &Session, item: ItemId) -> std::result::Result<Option<TranscribeWork>, String> {
     let Some(project_item) = s.project.item(item) else { return Ok(None) };
     let dur = match &project_item.kind {
         ItemKind::Media(m) => m.duration(),
@@ -137,10 +148,10 @@ fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>
     if project_item.as_media().is_some_and(|media| media.offline) {
         return Err(format!("{}: media is offline", project_item.name));
     }
-    let name = &project_item.name;
+    let name = project_item.name.clone();
     // The pending flag is thread-local and may have been left by another media request.
     let _ = filmcraft_media::pending::take();
-    let Some(src) = s.source(item) else {
+    let Some(mut src) = s.source(item) else {
         if filmcraft_media::pending::take() {
             return Err(format!("{name}: media is still loading"));
         }
@@ -150,42 +161,85 @@ fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<Vec<f32>>
         return Err(format!("{name}: media is still loading"));
     }
     if let Some(offline) = s.media.offline_status(item) {
-        return Err(format!("{name}: media is offline: {}", offline.error));
+        if offline.reason != filmcraft_render::offline::OfflineReason::Unreadable {
+            return Err(format!("{name}: media is offline: {}", offline.error));
+        }
+        // Unreadable is also recorded when a readable file's video decoder fails. Re-open the
+        // original to distinguish that wrapper (which forwards audio) from a silent SlateSource.
+        let Some(MediaRef::File { path }) = project_item.as_media().map(|media| &media.media) else {
+            return Err(format!("{name}: media is offline: {}", offline.error));
+        };
+        let path = s.media.follow(path).map_err(|e| format!("{name}: media is offline: {e}"))?;
+        let _ = filmcraft_media::pending::take();
+        let reopened = s.media.open_file(&path, &*s.services);
+        if filmcraft_media::pending::take() {
+            return Err(format!("{name}: media is still loading"));
+        }
+        src = reopened.map_err(|e| format!("{name}: cannot read its audio source: {e}"))?;
     }
     if !src.info().has_audio() {
         return Ok(None);
     }
-    let sr = filmcraft_speech::SAMPLE_RATE;
-    let rate = i64::from(sr);
+    let rate = i64::from(filmcraft_speech::SAMPLE_RATE);
     let len = dur.to_units_floor(rate).max(0);
     if len > MAX_TRANSCRIBE_SECONDS.saturating_mul(rate) {
         return Err(format!("{name}: longer than {} hours, too long to transcribe in one go", MAX_TRANSCRIBE_SECONDS / 3600));
     }
     let channels = src.info().audio().map_or(1, |audio| audio.channels);
     let chunk = audio_chunk_frames(rate, channels).ok_or_else(|| format!("{name}: invalid audio channel count ({channels})"))?;
+    Ok(Some(TranscribeWork { item, name, src, len, chunk }))
+}
+
+/// The mono speech-rate samples of `w`, read piece by piece; `on_piece` gets the fraction read so
+/// far and returns false to stop (Cancel).
+fn decode_audio(w: &TranscribeWork, on_piece: &mut dyn FnMut(f32) -> bool) -> std::result::Result<Vec<f32>, String> {
+    let name = &w.name;
+    let sr = filmcraft_speech::SAMPLE_RATE;
     let mut out: Vec<f32> = Vec::new();
-    out.try_reserve_exact(usize::try_from(len).unwrap_or(0)).map_err(|e| format!("{name}: not enough memory for its audio ({e})"))?;
+    out.try_reserve_exact(usize::try_from(w.len).unwrap_or(0)).map_err(|e| format!("{name}: not enough memory for its audio ({e})"))?;
     let mut start = 0i64;
-    while start < len {
-        let frames = usize::try_from(chunk.min(len - start)).unwrap_or(0);
+    while start < w.len {
+        let frames = usize::try_from(w.chunk.min(w.len - start)).unwrap_or(0);
         if frames == 0 {
             break;
         }
-        let buf = src.audio(start, frames, sr).map_err(|e| format!("{name}: cannot read its audio: {e}"))?;
+        let buf = w.src.audio(start, frames, sr).map_err(|e| format!("{name}: cannot read its audio: {e}"))?;
         out.extend(filmcraft_speech::downmix(&buf.channels));
-        start = start.saturating_add(chunk);
+        start = start.saturating_add(w.chunk);
+        let f = if w.len > 0 { (start.min(w.len) as f64 / w.len as f64) as f32 } else { 1.0 };
+        if !on_piece(f) {
+            return Err(STOPPED.into());
+        }
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 fn speech_err(e: SpeechError) -> EngineError {
     EngineError::Other(e.to_string())
 }
 
-/// The transcriber to use: the installed one, else the named catalogue model.
-fn transcriber(s: &Session, p: &Value) -> Result<Arc<dyn Transcriber>> {
+/// Where the recogniser comes from: a host's, installed in the session, or a catalogue model that
+/// is loaded where the work runs (the job's thread for a background transcription: loading
+/// Whisper takes a while and must not hold up the editor).
+enum TranscriberSource {
+    Installed(Arc<dyn Transcriber>),
+    Model { dir: std::path::PathBuf, id: String },
+}
+
+impl TranscriberSource {
+    fn load(self) -> std::result::Result<Arc<dyn Transcriber>, String> {
+        match self {
+            TranscriberSource::Installed(t) => Ok(t),
+            TranscriberSource::Model { dir, id } => filmcraft_speech::load(&dir, &id).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// The recogniser to use: the installed one, else the named catalogue model, checked here (an
+/// unknown model or a build without speech-to-text fails at once) but not loaded yet.
+fn transcriber(s: &Session, p: &Value) -> Result<TranscriberSource> {
     if let Some(t) = &s.transcriber {
-        return Ok(t.clone());
+        return Ok(TranscriberSource::Installed(t.clone()));
     }
     // Settings ▸ Media Analysis & Transcription ▸ Speech model
     let model = str_p(p, "model").unwrap_or(&s.prefs.media_analysis.whisper_model);
@@ -196,13 +250,33 @@ fn transcriber(s: &Session, p: &Value) -> Result<Arc<dyn Transcriber>> {
         return Err(EngineError::Other(NO_SPEECH.into()));
     }
     let dir = models_dir().ok_or_else(|| EngineError::Other("no data directory for speech models".into()))?;
-    filmcraft_speech::load(&dir, model).map_err(speech_err)
+    Ok(TranscriberSource::Model { dir, id: model.to_string() })
+}
+
+/// What a stopped (cancelled) transcription reports.
+const STOPPED: &str = "stopped: nothing was changed";
+/// Progress steps per clip: reading its audio is the first tenth, recognising it the rest.
+const PROGRESS_STEPS: u64 = 1000;
+const DECODE_STEPS: u64 = PROGRESS_STEPS / 10;
+
+type Transcribed = Vec<(ItemId, Transcript)>;
+type PendingResults = Arc<std::sync::Mutex<Option<Transcribed>>>;
+
+/// A background transcription whose transcripts are stored when it finishes ([`poll`]).
+pub struct PendingTranscribe {
+    pub job: u64,
+    /// `Session::document_epoch` when it started: ids mean something else in another project.
+    epoch: u64,
+    results: PendingResults,
 }
 
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let items = targets(s, p);
     if items.is_empty() {
         return Err(bad("transcript.generate", "nothing to transcribe (pass `items`, select clips, or open a sequence with audio)"));
+    }
+    if let Some(job) = running_job(s) {
+        return Err(EngineError::Other(format!("a transcription is already running (job {job}): wait for it or cancel it")));
     }
     let t = transcriber(s, p)?;
     // Settings ▸ Media Analysis & Transcription: language (or auto-detect) and speaker labelling
@@ -216,45 +290,161 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         diarize: bool_p(p, "diarize").unwrap_or(ma.speaker_labeling != "off"),
         max_speakers: u64_p(p, "maxSpeakers").map(|n| n.clamp(1, 32) as usize).unwrap_or(Options::default().max_speakers),
     };
-    let mut done: Vec<(ItemId, Transcript)> = Vec::new();
+    let mut work = Vec::new();
     let mut skipped = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
     for item in items {
-        let audio = match item_audio(s, item) {
-            Ok(Some(audio)) => audio,
-            Ok(None) => {
-                skipped.push(item.0);
-                continue;
-            }
+        match item_source(s, item) {
+            Ok(Some(w)) => work.push(w),
+            Ok(None) => skipped.push(item.0),
             Err(e) => {
                 log::warn!("transcript.generate: {e}");
                 skipped.push(item.0);
                 unreadable.push(e);
-                continue;
             }
-        };
-        let mut tr = t.transcribe(&audio, &opts, &mut |_, _| true).map_err(speech_err)?;
-        tr.normalize();
-        done.push((item, tr));
+        }
     }
-    if done.is_empty() {
+    if work.is_empty() {
         // say why a clip with audio could not be read, not that there was no audio
         if let Some(e) = unreadable.first() {
             return Err(EngineError::Other(e.clone()));
         }
         return Err(EngineError::Other("none of the clips has audio to transcribe".into()));
     }
+    // in the background (the app), or here until done (agents and the CLI, as before)
+    let wait = bool_p(p, "wait").unwrap_or(true);
+    let label = format!("Transcribe ({} clip{})", work.len(), if work.len() == 1 { "" } else { "s" });
+    let job = crate::narration::new_job(s, label);
+    job.progress.total.store((work.len() as u64).saturating_mul(PROGRESS_STEPS), std::sync::atomic::Ordering::Relaxed);
+    let results: PendingResults = Arc::default();
+    let (prog, res, out) = (job.progress.clone(), job.result.clone(), results.clone());
+    let id = job.id;
+    s.transcribe_jobs.push(PendingTranscribe { job: id, epoch: s.document_epoch, results: results.clone() });
+    crate::narration::spawn(s, job, wait, "filmcraft-transcribe", move || {
+        let t0 = web_time::Instant::now();
+        // the model loads here, in the job: a failure ends the job with its reason
+        set_status(&prog, "Loading the speech model".into());
+        let r = t.load().and_then(|t| run_transcription(&work, t.as_ref(), &opts, &prog)).map(|done| {
+            let words: usize = done.iter().map(|(_, t)| t.words.len()).sum();
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+            format!("Transcribed {words} word(s)")
+        });
+        crate::narration::finish(&prog, &res, r, t0);
+    })?;
+    if !wait {
+        return Ok(json!({"job": id, "skipped": skipped, "errors": unreadable}));
+    }
+    // the job ran here: apply it now and report as before
+    let failed = s.jobs.iter().find(|j| j.id == id).and_then(|j| j.progress.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+    let done = results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    s.transcribe_jobs.retain(|j| j.job != id);
+    let Some(done) = done else { return Err(EngineError::Other(failed.unwrap_or_else(|| "transcription failed".into()))) };
     let report: Vec<Value> = done
         .iter()
         .map(|(i, t)| json!({"item": i.0, "words": t.words.len(), "speakers": t.speakers.len(), "language": t.language, "source": t.source}))
         .collect();
+    apply_transcripts(s, done)?;
+    Ok(json!({"items": report, "skipped": skipped, "errors": unreadable}))
+}
+
+fn set_status(prog: &filmcraft_export::Progress, status: String) {
+    *prog.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+}
+
+/// Transcribe every clip of `work` in turn, reporting progress and stopping on cancel. A clip whose
+/// audio cannot be read is left out; the job fails only when no clip could be transcribed.
+fn run_transcription(
+    work: &[TranscribeWork],
+    t: &dyn Transcriber,
+    opts: &Options,
+    prog: &filmcraft_export::Progress,
+) -> std::result::Result<Transcribed, String> {
+    use std::sync::atomic::Ordering;
+    let mut done = Vec::new();
+    let mut first_error = None;
+    for (k, w) in work.iter().enumerate() {
+        if prog.cancel.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
+        let base = (k as u64).saturating_mul(PROGRESS_STEPS);
+        let step = |f: f32, span: u64| (f64::from(if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 }) * span as f64) as u64;
+        let mut reading = |f: f32| {
+            prog.done.store(base + step(f, DECODE_STEPS), Ordering::Relaxed);
+            set_status(prog, format!("Reading the audio of {}: {:.0}%", w.name, f * 100.0));
+            !prog.cancel.load(Ordering::Relaxed)
+        };
+        let audio = match decode_audio(w, &mut reading) {
+            Ok(audio) => audio,
+            Err(e) if e == STOPPED => return Err(e),
+            Err(e) => {
+                log::warn!("transcript.generate: {e}");
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
+        let mut recognising = |f: f32, what: &str| {
+            prog.done.store(base + DECODE_STEPS + step(f, PROGRESS_STEPS - DECODE_STEPS), Ordering::Relaxed);
+            set_status(prog, format!("{}: {what}", w.name));
+            !prog.cancel.load(Ordering::Relaxed)
+        };
+        let mut tr = t.transcribe(&audio, opts, &mut recognising).map_err(|e| e.to_string())?;
+        if prog.cancel.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
+        tr.normalize();
+        done.push((w.item, tr));
+        prog.done.store(base + PROGRESS_STEPS, Ordering::Relaxed);
+    }
+    if done.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "none of the clips has audio to transcribe".into()));
+    }
+    Ok(done)
+}
+
+/// Store transcripts as one undo step (items no longer in the project are left out).
+fn apply_transcripts(s: &mut Session, done: Transcribed) -> Result<()> {
     s.edit("Transcribe", move |pr, _| {
         for (i, t) in done {
-            pr.transcripts.insert(i, Arc::new(t));
+            if pr.item(i).is_some() {
+                pr.transcripts.insert(i, Arc::new(t));
+            }
         }
         Ok(())
     })?;
-    Ok(json!({"items": report, "skipped": skipped, "errors": unreadable}))
+    Ok(())
+}
+
+/// Store the transcripts of finished background transcriptions (one undo step each) and drop
+/// finished or cancelled ones. Called once per UI frame from [`Session::poll_persistence`].
+pub fn poll(s: &mut Session) {
+    use std::sync::atomic::Ordering;
+    let mut i = 0;
+    while i < s.transcribe_jobs.len() {
+        let job = s.jobs.iter().find(|j| j.id == s.transcribe_jobs[i].job);
+        let finished = job.is_none_or(|j| j.progress.finished.load(Ordering::Relaxed));
+        let cancelled = job.is_some_and(|j| j.progress.cancel.load(Ordering::Relaxed));
+        if !finished {
+            i += 1;
+            continue;
+        }
+        let pj = s.transcribe_jobs.remove(i);
+        let done = pj.results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if pj.epoch != s.document_epoch {
+            if done.is_some() {
+                s.error_toast("transcript.generate", "Transcribe: the project was replaced; nothing was changed");
+            }
+            continue;
+        }
+        let Some(done) = done.filter(|_| !cancelled) else { continue };
+        if let Err(e) = apply_transcripts(s, done) {
+            s.error_toast("transcript.generate", format!("Transcribe: {e}"));
+        }
+    }
+}
+
+/// Whether a transcription is running in the background (its job id).
+pub fn running_job(s: &Session) -> Option<u64> {
+    s.transcribe_jobs.first().map(|j| j.job)
 }
 
 /// Enabled audio placements, including media inside nested sequences, without recursive walks.
@@ -537,7 +727,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "transcript.generate",
             "Transcribe…",
             &["Sequence", "Transcript"],
-            r#"{"items":[id]?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?}"#,
+            r#"{"items":[id]?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?,"wait":bool=true}"#,
             can_transcribe,
             generate,
             true,

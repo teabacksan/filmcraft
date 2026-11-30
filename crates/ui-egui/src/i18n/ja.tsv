@@ -3768,3 +3768,7 @@
 	Toggle Color Grading Section	カラーグレーディングのセクションを切り替え
 	Color Grading Section	カラーグレーディングのセクション
 	Read Video Scopes	ビデオスコープを読み取る
+# Transcribing in the background (Text panel).
+	Transcribing…	文字起こし中…
+	Stopping…	停止中…
+	Transcribing in the background (see the Text panel or Progress)	バックグラウンドで文字起こし中（テキストパネルまたは進行状況を参照）

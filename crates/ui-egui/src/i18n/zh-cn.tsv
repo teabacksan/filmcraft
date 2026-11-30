@@ -3778,3 +3778,7 @@
 	Toggle Color Grading Section	切换色彩分级分区
 	Color Grading Section	色彩分级分区
 	Read Video Scopes	读取视频示波器
+# Transcribing in the background (Text panel).
+	Transcribing…	正在转录…
+	Stopping…	正在停止…
+	Transcribing in the background (see the Text panel or Progress)	正在后台转录（见文本面板或进度）
